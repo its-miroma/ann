@@ -2,7 +2,9 @@ name: Generate diff
 on:
   pull_request_target:
     types:
+      - closed
       - labeled
+      - unlabeled
 
 permissions: {}
 
@@ -10,7 +12,7 @@ jobs:
   diff: ## RUNS UNTRUSTED CODE, DO NOT USE ANY SECRETS
     name: Generate diff
     runs-on: ubuntu-latest
-    if: github.event.label.name == 'unpick'
+    if: github.event.action == 'labeled' && github.event.label.name == 'unpick'
     steps:
       - name: Setup Java
         uses: actions/setup-java@v6
@@ -23,13 +25,13 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           allow-unsafe-pr-checkout: true
       - name: Fetch base
-        run: git fetch origin ${{ github.event.pull_request.base.sha  }}
+        run: git fetch origin ${{ github.event.pull_request.base.sha }}
       - name: Setup Gradle
         uses: gradle/actions/wrapper-validation@v6
       - name: Decompile with new unpicks
         run: ./gradlew decompileVineflower --output=output-b
       - name: Checkout old unpicks
-        run: git checkout ${{ github.event.pull_request.base.sha  }}
+        run: git checkout ${{ github.event.pull_request.base.sha }}
       - name: Decompile with old unpicks
         run: ./gradlew decompileVineflower --output=output-a
       - name: Generate diff
@@ -41,11 +43,11 @@ jobs:
           path: changes/
           if-no-files-found: error
 
-  submit: # RUNS WITH PULL REQUESTS PERMISSIONS, DO NOT RUN UNTRUSTED CODE
+  submit: # RUNS WITH DEPLOYMENTS PERMISSIONS, DO NOT RUN UNTRUSTED CODE
     name: Submit diff
     needs: diff
     permissions:
-      pull-requests: write
+      deployments: write
     runs-on: ubuntu-latest
     steps:
       - name: Download diff
@@ -53,66 +55,93 @@ jobs:
         with:
           path: changes/
           name: changes
-      - name: Find old diff comment
-        run: |
-          QUERY='[.[] | select(.user.id == 41898282 and (.body | contains("<!-- GENERATED DIFF -->"))) | .id][0]' 
-          COMMENT="$(gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments" --jq "$QUERY")"
-          echo "comment=$COMMENT" >> "$GITHUB_OUTPUT"
-        env:
-          ISSUE: ${{ github.event.pull_request.number }}
-          GH_TOKEN: ${{ github.token }}
-        id: get-comment
-      - name: Upload gist
-        run: |
-          GIST="$(gh gist create -f "unpick-changes-$HASH.diff" -d "Unpick diff for $PR_WEB commit $HASH" changes/changes.diff)/raw/changes.diff"
-          RAW_GIST="$(echo "$GIST" | sed 's/^https:\/\/gist.github.com/https:\/\/gist.githubusercontent.com/')"
-          echo "gist=$GIST" >> "$GITHUB_OUTPUT"
-          echo "raw-gist=$RAW_GIST" >> "$GITHUB_OUTPUT"
-        id: upload-gist
+      - name: Update PR file in repo gist
+        id: update-gist
         env:
           GH_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: ${{ vars.DIFF_GIST_ID }}
+          FILE_NAME: "pr-${{ github.event.pull_request.number }}.diff"
           HASH: ${{ github.event.pull_request.head.sha }}
+          PR_NUM: ${{ github.event.pull_request.number }}
           PR_WEB: ${{ github.event.pull_request.html_url }}
-      - name: Generate comment body
         run: |
-          FANCY_DIFF="$(jq -rn --arg gist "$RAW_GIST" '"https://diffs.dev/?patch_url=" + ($gist | @uri)')"
-          SIZE="$(wc -c changes/changes.diff | cut -d' ' -f1)"
-          if [ "$SIZE" -lt 40960 ]
-          then
-            DIFF_SECTION="$(
-              echo '<details>' &&
-              echo '<summary>Applied unpick diff</summary>' &&
-              echo &&
-              echo '```diff' &&
-              cat changes/changes.diff &&
-              echo &&
-              echo '```' &&
-              echo &&
-              echo '</details>'
-            )"
-          else
-            DIFF_SECTION="$(echo "Diff too large, inline diff unavailable")"
-          fi
-          CONTENT="$(
-            echo "$DIFF_SECTION" &&
-            echo
-            echo "Available [as a gist]($GIST), and [as a fancy diff]($FANCY_DIFF)"
+          [ -z "$GIST_ID" ] && { echo "Set vars.DIFF_GIST_ID once before running."; exit 1; }
+
+          CONTENT_JSON="$(jq -Rs . < changes/changes.diff)"
+          DESC="Unpick diffs for $GITHUB_REPOSITORY (latest: PR #$PR_NUM @ ${HASH:0:7} - $PR_WEB)"
+
+          GIST_JSON="$(gh api "gists/$GIST_ID" -X PATCH \
+            --input - <<EOF
+          {
+            "description": $(printf '%s' "$DESC" | jq -Rs .),
+            "files": {
+              "$FILE_NAME": {
+                "content": $CONTENT_JSON
+              }
+            }
+          }
+          EOF
           )"
-          PREAMBLE='<!-- GENERATED DIFF -->'
-          printf '%s\n%s' "$PREAMBLE" "$CONTENT" > body.txt
-        id: generate-body
+
+          FILE_RAW_URL="$(printf '%s' "$GIST_JSON" | jq -r --arg f "$FILE_NAME" '.files[$f].raw_url')"
+          FANCY_DIFF="$(jq -rn --arg raw "$FILE_RAW_URL" '"https://diffs.dev/?patch_url=" + ($raw | @uri)')"
+
+          echo "file_raw_url=$FILE_RAW_URL" >> "$GITHUB_OUTPUT"
+          echo "fancy_diff=$FANCY_DIFF" >> "$GITHUB_OUTPUT"
+      - name: Create deployment status with diff link
         env:
-          GIST: ${{ steps.upload-gist.outputs.gist }}
-          RAW_GIST: ${{ steps.upload-gist.outputs.raw-gist }}
-      - name: Update old diff comment
-        if: steps.get-comment.outputs.comment != null
-        run: gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT" -X PATCH -F body=@body.txt
-        env:
-          COMMENT: ${{ steps.get-comment.outputs.comment }}
           GH_TOKEN: ${{ github.token }}
-      - name: Submit new diff comment
-        if: steps.get-comment.outputs.comment == null
-        run: gh issue comment -R "$GITHUB_REPOSITORY" "$ISSUE" -F body.txt
+          HASH: ${{ github.event.pull_request.head.sha }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          FILE_RAW_URL: ${{ steps.update-gist.outputs.file_raw_url }}
+          FANCY_DIFF: ${{ steps.update-gist.outputs.fancy_diff }}
+        run: |
+          DEPLOYMENT_ID="$(gh api "repos/$GITHUB_REPOSITORY/deployments" -X POST \
+            -f ref="$HASH" \
+            -f environment="pr-$PR_NUM" \
+            --raw-field transient_environment=true \
+            --raw-field auto_merge=false \
+            --raw-field required_contexts='[]' \
+            --jq '.id')"
+
+          gh api "repos/$GITHUB_REPOSITORY/deployments/$DEPLOYMENT_ID/statuses" -X POST \
+            -f state="success" \
+            -f environment_url="$FANCY_DIFF" \
+            -f log_url="$FILE_RAW_URL" \
+            -f description="PR #$PR_NUM diff (${HASH:0:7})" >/dev/null
+
+  cleanup:
+    name: Cleanup PR diff
+    permissions:
+      deployments: write
+    runs-on: ubuntu-latest
+    if: github.event.action == 'closed' || (github.event.action == 'unlabeled' && github.event.label.name == 'unpick')
+    steps:
+      - name: Remove PR diff file and deployments
         env:
-          ISSUE: ${{ github.event.pull_request.number }}
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GIST_TOKEN }}
+          DEPLOY_TOKEN: ${{ github.token }}
+          GIST_ID: ${{ vars.DIFF_GIST_ID }}
+          FILE_NAME: "pr-${{ github.event.pull_request.number }}.diff"
+          ENV_NAME: "pr-${{ github.event.pull_request.number }}"
+          REASON: ${{ github.event.action == 'closed' && 'PR closed' || 'unpick label removed' }}
+        run: |
+          if [ -n "$GIST_ID" ]; then
+            gh api "gists/$GIST_ID" -X PATCH \
+              --input - <<EOF
+          {
+            "files": {
+              "$FILE_NAME": null
+            }
+          }
+          EOF
+          fi
+
+          DEPLOY_IDS="$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=$ENV_NAME" --jq '.[].id')"
+          for DEPLOY_ID in $DEPLOY_IDS; do
+            GH_TOKEN="$DEPLOY_TOKEN" gh api "repos/$GITHUB_REPOSITORY/deployments/$DEPLOY_ID/statuses" -X POST \
+              -f state="inactive" \
+              -f description="$REASON" >/dev/null
+
+            GH_TOKEN="$DEPLOY_TOKEN" gh api "repos/$GITHUB_REPOSITORY/deployments/$DEPLOY_ID" -X DELETE >/dev/null || true
+          done
